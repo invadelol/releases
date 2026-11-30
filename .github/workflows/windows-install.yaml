@@ -1,0 +1,342 @@
+name: Windows setup
+
+# Invade-Setup.exe: the small Windows installer the download page links to. It reads the update
+# feed of this repo's latest release, downloads that release's Windows installer, checks its
+# signature with the release key and runs it. SmartScreen trusts an unsigned file one exact file
+# at a time, so this file is built once and published once, on the `installer` prerelease of this
+# repo, and never changes with a release: it always installs whatever release is current.
+#
+# Every run builds it once (app/installer) and tests that very file on a Windows runner, one step
+# per scenario: a fresh install; the same install as the full installer, file for file; upgrades
+# of an existing install (running, in another folder, same version); an install of the previous
+# release followed by the app's own update; the uninstall. The app is kept away from every server
+# but GitHub during the test.
+#
+# Two more jobs check the other free ways to install without the warning:
+#   winget  the winget manifests of the latest release (app/scripts/winget.mjs), validated and
+#           installed for real with winget, as winget-pkgs' own checks do;
+#   msix    the Microsoft Store package (app/packaging/msix): the app built in release mode,
+#           packed as a test package (throwaway identity, self-signed), installed, started from
+#           the Start menu entry and checked to run as a packaged app.
+#
+# Publishing is off unless asked: publish=true uploads the tested file to the `installer` release
+# (the only thing this workflow can publish). It refuses when a file is already there, unless
+# replace=true: a new file starts SmartScreen's trust from zero.
+#
+# Same rules as ci.yaml: started by hand only, every command that touches the app's code goes
+# through .github/scripts/q.sh and its output is sealed, no caches.
+#
+#   gh workflow run windows-install.yaml -R invadelol/releases -f ref=<branch>
+#   gh workflow run windows-install.yaml -R invadelol/releases -f ref=<branch> -f publish=true
+#   node ~/.invade-ci/open-logs.mjs <run-id>
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit of invadelol/app
+        type: string
+        required: true
+        default: main
+      publish:
+        description: Upload the tested Invade-Setup.exe to the `installer` release
+        type: boolean
+        default: false
+      replace:
+        description: With publish, replace an Invade-Setup.exe already published (resets SmartScreen's trust)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-install-${{ inputs.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: never
+  NO_COLOR: 1
+
+jobs:
+  setup:
+    name: Build and install test
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: invadelol/app
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.APP_DEPLOY_KEY }}
+          persist-credentials: false
+          path: app
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      # The two newest stable releases of this repo: the setup installs the first, the update
+      # test starts from the second. Public data only.
+      - name: Releases to test
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tags=$(gh api 'repos/invadelol/releases/releases?per_page=20' \
+            --jq '[.[] | select(.draft | not) | select(.prerelease | not) | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))] | .[0:2] | .[]' | tr -d '\r')
+          latest=$(echo "$tags" | sed -n 1p)
+          previous=$(echo "$tags" | sed -n 2p)
+          feed=$(curl -fsSL https://github.com/invadelol/releases/releases/latest/download/latest.json | jq -r .version | tr -d '\r')
+          echo "latest release ${latest}, previous ${previous}, update feed ${feed}"
+          if [ -z "$previous" ] || [ "v$feed" != "$latest" ]; then
+            echo 'The update feed does not name the latest release: test again once it is published.'
+            exit 1
+          fi
+          {
+            echo "LATEST=${latest#v}"
+            echo "PREVIOUS=${previous#v}"
+            echo "SETUP=$RUNNER_TEMP/setup/Invade-Setup.exe"
+            echo "SETUP_PREVIOUS=$RUNNER_TEMP/setup-test/Invade-Setup-previous.exe"
+          } >> "$GITHUB_ENV"
+      - name: Tests
+        working-directory: app/installer
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" cargo test --locked
+      - name: Clippy
+        working-directory: app/installer
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" cargo clippy --locked --all-targets -- -D warnings
+      # The file people download. Built once here; the publish job uploads this very file.
+      - name: Build
+        id: build
+        working-directory: app/installer
+        env:
+          RUSTFLAGS: -Awarnings
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" cargo build --release --locked
+          mkdir -p "$RUNNER_TEMP/setup"
+          cp target/release/invade-setup.exe "$SETUP"
+      # A test build on the previous release's feed, for the update scenario. Never uploaded.
+      - name: Build the test copy
+        working-directory: app/installer
+        env:
+          RUSTFLAGS: -Awarnings
+        run: |
+          INVADE_SETUP_TEST_FEED="https://github.com/invadelol/releases/releases/download/v$PREVIOUS/latest.json" \
+            bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" cargo build --release --locked --target-dir target-test
+          mkdir -p "$RUNNER_TEMP/setup-test"
+          cp target-test/release/invade-setup.exe "$SETUP_PREVIOUS"
+      - name: File
+        run: |
+          ls -l "$SETUP" | awk '{print "size: " $5 " bytes"}'
+          sha256sum "$SETUP" | awk '{print "sha256: " $1}'
+      # Version info, manifest, the one feed and key it trusts, Defender's verdict.
+      - name: Inspect
+        working-directory: app
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pwsh -NoProfile -File installer/test/inspect.ps1 -Exe "$SETUP"
+      # Real installs, in this order (later scenarios compare with what earlier ones measured).
+      - name: 'Install: fresh machine'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: app
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pwsh -NoProfile -File installer/test/install.ps1 -Scenario fresh -Setup "$SETUP" -SetupPrevious "$SETUP_PREVIOUS" -Latest "$LATEST" -Previous "$PREVIOUS"
+      - name: 'Install: same as the full installer'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: app
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pwsh -NoProfile -File installer/test/install.ps1 -Scenario same-as-nsis -Setup "$SETUP" -SetupPrevious "$SETUP_PREVIOUS" -Latest "$LATEST" -Previous "$PREVIOUS"
+      - name: 'Install: upgrade of the previous release, running'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: app
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pwsh -NoProfile -File installer/test/install.ps1 -Scenario upgrade -Setup "$SETUP" -SetupPrevious "$SETUP_PREVIOUS" -Latest "$LATEST" -Previous "$PREVIOUS"
+      - name: 'Install: upgrade in a custom folder'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: app
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pwsh -NoProfile -File installer/test/install.ps1 -Scenario custom-folder -Setup "$SETUP" -SetupPrevious "$SETUP_PREVIOUS" -Latest "$LATEST" -Previous "$PREVIOUS"
+      - name: 'Install: same version again'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: app
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pwsh -NoProfile -File installer/test/install.ps1 -Scenario same-version -Setup "$SETUP" -SetupPrevious "$SETUP_PREVIOUS" -Latest "$LATEST" -Previous "$PREVIOUS"
+      - name: 'Install: previous release, then its update'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: app
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pwsh -NoProfile -File installer/test/install.ps1 -Scenario update -Setup "$SETUP" -SetupPrevious "$SETUP_PREVIOUS" -Latest "$LATEST" -Previous "$PREVIOUS"
+      - name: 'Install: uninstall'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: app
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pwsh -NoProfile -File installer/test/install.ps1 -Scenario uninstall -Setup "$SETUP" -SetupPrevious "$SETUP_PREVIOUS" -Latest "$LATEST" -Previous "$PREVIOUS"
+      # Only the file that passed every step above, and only to be published.
+      - uses: actions/upload-artifact@v4
+        if: inputs.publish
+        with:
+          name: Invade-Setup
+          path: ${{ env.SETUP }}
+          if-no-files-found: error
+          retention-days: 3
+      - name: Seal the log
+        if: always()
+        env:
+          NAME: windows-setup
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/seal.sh"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sealed-windows-setup
+          path: ${{ runner.temp }}/sealed-windows-setup.enc
+          if-no-files-found: ignore
+          retention-days: 14
+
+  winget:
+    name: winget manifests
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: invadelol/app
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.APP_DEPLOY_KEY }}
+          persist-credentials: false
+          path: app
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Latest release
+        run: |
+          set -euo pipefail
+          latest=$(curl -fsSL https://github.com/invadelol/releases/releases/latest/download/latest.json | jq -r .version | tr -d '\r')
+          echo "latest release ${latest}"
+          echo "LATEST=${latest}" >> "$GITHUB_ENV"
+      - name: Write the manifests
+        working-directory: app
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" node scripts/winget.mjs "$LATEST"
+      - name: Validate and install with winget
+        working-directory: app
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pwsh -NoProfile -File packaging/winget/test.ps1 -Manifest "packaging/winget/manifests/i/Invade/Invade/$LATEST"
+      - name: Seal the log
+        if: always()
+        env:
+          NAME: windows-winget
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/seal.sh"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sealed-windows-winget
+          path: ${{ runner.temp }}/sealed-windows-winget.enc
+          if-no-files-found: ignore
+          retention-days: 14
+
+  msix:
+    name: Store package (MSIX)
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: invadelol/app
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.APP_DEPLOY_KEY }}
+          persist-credentials: false
+          path: app
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install
+        working-directory: app
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pnpm install --frozen-lockfile
+      - name: Build the frontend
+        working-directory: app
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pnpm build
+      # The release build tauri-action makes, without an installer around it (so nothing to sign).
+      - name: Build the app
+        working-directory: app
+        env:
+          RUSTFLAGS: -Awarnings
+        run: |
+          echo '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":false}}' > "$RUNNER_TEMP/tauri-prebuilt.json"
+          bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pnpm tauri build --no-bundle --config "$RUNNER_TEMP/tauri-prebuilt.json"
+      - name: Pack the test package
+        working-directory: app
+        run: |
+          exe=$(ls src-tauri/target/release/*.exe | grep -iv -e setup -e uninstall | head -n 1)
+          version=$(node -p "require('./package.json').version")
+          bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pwsh -NoProfile -File packaging/msix/build.ps1 -Exe "$exe" -Version "$version" -Out "$RUNNER_TEMP/msix" -Test
+      # The app reaches GitHub only while it runs here: its site and the statistics service
+      # resolve nowhere, so a test run never counts as a player.
+      - name: Keep the app off its servers
+        shell: pwsh
+        run: |
+          $hosts = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+          foreach ($name in 'invade.lol', 'www.invade.lol', 'eu.aptabase.com') { Add-Content $hosts "0.0.0.0 $name"; Add-Content $hosts ":: $name" }
+          Clear-DnsClientCache
+      # Installs it, starts it from the Start menu, checks it runs as a packaged app (updater off,
+      # start at login through the startup task), then removes it.
+      - name: Install and start the test package
+        working-directory: app
+        run: |
+          msix=$(ls "$RUNNER_TEMP"/msix/*_test.msix)
+          bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pwsh -NoProfile -File packaging/msix/test.ps1 -Msix "$msix" -Cer "$RUNNER_TEMP/msix/invade-msix-test.cer"
+      - name: Seal the log
+        if: always()
+        env:
+          NAME: windows-msix
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/seal.sh"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sealed-windows-msix
+          path: ${{ runner.temp }}/sealed-windows-msix.enc
+          if-no-files-found: ignore
+          retention-days: 14
+
+  publish:
+    name: Publish Invade-Setup.exe
+    needs: setup
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Invade-Setup
+      # A prerelease, so it never becomes the latest release the app's updater reads.
+      - name: Upload to the installer release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPLACE: ${{ inputs.replace }}
+        run: |
+          set -euo pipefail
+          sha256sum Invade-Setup.exe > Invade-Setup.exe.sha256
+          echo "sha256: $(cut -d' ' -f1 Invade-Setup.exe.sha256)"
+          if gh release view installer --repo invadelol/releases > /dev/null 2>&1; then
+            if gh release view installer --repo invadelol/releases --json assets --jq '.assets[].name' | grep -qx 'Invade-Setup.exe' \
+              && [ "$REPLACE" != 'true' ]; then
+              echo 'Invade-Setup.exe is already published. Its SmartScreen trust belongs to that exact file:'
+              echo 'run again with replace=true only if the setup itself has to change.'
+              exit 1
+            fi
+          else
+            gh release create installer --repo invadelol/releases --target main --prerelease --latest=false \
+              --title 'Invade Setup' \
+              --notes 'The small Windows installer: it downloads the latest Invade, checks its signature and installs it. Download: https://github.com/invadelol/releases/releases/download/installer/Invade-Setup.exe'
+          fi
+          gh release upload installer Invade-Setup.exe Invade-Setup.exe.sha256 --repo invadelol/releases --clobber
+      - name: Check the download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o downloaded.exe https://github.com/invadelol/releases/releases/download/installer/Invade-Setup.exe
+          cmp downloaded.exe Invade-Setup.exe
+          echo 'The download URL serves the tested file.'
+          latest=$(gh api repos/invadelol/releases/releases/latest --jq .tag_name)
+          case "$latest" in
+            v*) echo "The latest release is still $latest: the update feed is unchanged." ;;
+            *) echo "The latest release became $latest: the app's update feed is broken."; exit 1 ;;
+          esac

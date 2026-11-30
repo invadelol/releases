@@ -154,6 +154,30 @@ jobs:
           # One publisher assembles latest.json after every platform is ready.
           includeUpdaterJson: false
           args: ${{ matrix.args }} --config ${{ runner.temp }}/tauri-prebuilt.json
+      # The Microsoft Store package (app/packaging/msix), from the exe tauri-action just built.
+      # Unsigned: the Store signs it. Skipped until packaging/msix/identity.json holds the identity
+      # the Store gave, and for tags without the packaging.
+      - name: Store package (MSIX)
+        id: msix
+        if: runner.os == 'Windows'
+        working-directory: app
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [ ! -f packaging/msix/build.ps1 ] || grep -q PLACEHOLDER packaging/msix/identity.json; then
+            echo 'No Store identity yet: skipped.'
+            exit 0
+          fi
+          exe=$(ls src-tauri/target/release/*.exe | grep -iv -e setup -e uninstall | head -n 1)
+          bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pwsh -NoProfile -File packaging/msix/build.ps1 -Exe "$exe" -Version "${TAG#v}" -Out "$RUNNER_TEMP/msix"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.msix.outputs.built == 'true'
+        with:
+          name: store-msix
+          path: ${{ runner.temp }}/msix/*.msix
+          if-no-files-found: error
+          retention-days: 30
       - name: Seal the log
         if: always()
         env:
@@ -191,6 +215,27 @@ jobs:
           bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" node scripts/build-updater-feed.mjs "${RELEASE_TAG#v}" release.json . latest.json
           gh release upload "$RELEASE_TAG" --repo invadelol/releases latest.json --clobber
           gh release edit "$RELEASE_TAG" --repo invadelol/releases --draft=false --latest
+      # winget manifests for this release (app/scripts/winget.mjs), hashed from the published
+      # setup: the folder goes as is into a pull request on microsoft/winget-pkgs.
+      - name: winget manifests
+        id: winget
+        working-directory: app
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          if [ ! -f scripts/winget.mjs ]; then
+            echo 'This tag has no scripts/winget.mjs: skipped.'
+            exit 0
+          fi
+          bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" node scripts/winget.mjs "${RELEASE_TAG#v}"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.winget.outputs.built == 'true'
+        with:
+          name: winget-manifests
+          path: app/packaging/winget/manifests
+          if-no-files-found: error
+          retention-days: 30
       - name: Seal the log
         if: always()
         env:
