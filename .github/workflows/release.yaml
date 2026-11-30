@@ -141,7 +141,7 @@ jobs:
           releaseBody: |
             Builds are not code-signed. Installed copies update themselves: Invade checks for new versions in the background and installs when you click **Update** (Settings → Updates).
 
-            - **Windows**: `Invade_*_x64-setup.exe`. SmartScreen may warn: click **More info → Run anyway**.
+            - **Windows**: [Invade-Setup.exe](https://github.com/invadelol/releases/releases/download/installer/Invade-Setup.exe) installs the latest version. The full installer `Invade_*_x64-setup.exe` is below; SmartScreen may warn about it: click **More info → Run anyway**.
             - **macOS Apple Silicon (M1 and later)**: `Invade_*_aarch64.dmg`
             - **macOS Intel**: `Invade_*_x64.dmg`
 
