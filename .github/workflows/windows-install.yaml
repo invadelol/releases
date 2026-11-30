@@ -12,8 +12,16 @@ name: Windows setup
 # release followed by the app's own update; the uninstall. The app is kept away from every server
 # but GitHub during the test.
 #
-# publish=true then uploads the tested file to the `installer` release. It refuses when a file is
-# already there, unless replace=true: a new file starts SmartScreen's trust from zero.
+# Two more jobs check the other free ways to install without the warning:
+#   winget  the winget manifests of the latest release (app/scripts/winget.mjs), validated and
+#           installed for real with winget, as winget-pkgs' own checks do;
+#   msix    the Microsoft Store package (app/packaging/msix): the app built in release mode,
+#           packed as a test package (throwaway identity, self-signed), installed, started from
+#           the Start menu entry and checked to run as a packaged app.
+#
+# Publishing is off unless asked: publish=true uploads the tested file to the `installer` release
+# (the only thing this workflow can publish). It refuses when a file is already there, unless
+# replace=true: a new file starts SmartScreen's trust from zero.
 #
 # Same rules as ci.yaml: started by hand only, every command that touches the app's code goes
 # through .github/scripts/q.sh and its output is sealed, no caches.
@@ -174,6 +182,115 @@ jobs:
         with:
           name: sealed-windows-setup
           path: ${{ runner.temp }}/sealed-windows-setup.enc
+          if-no-files-found: ignore
+          retention-days: 14
+
+  winget:
+    name: winget manifests
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: invadelol/app
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.APP_DEPLOY_KEY }}
+          persist-credentials: false
+          path: app
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Latest release
+        run: |
+          set -euo pipefail
+          latest=$(curl -fsSL https://github.com/invadelol/releases/releases/latest/download/latest.json | jq -r .version | tr -d '\r')
+          echo "latest release ${latest}"
+          echo "LATEST=${latest}" >> "$GITHUB_ENV"
+      - name: Write the manifests
+        working-directory: app
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" node scripts/winget.mjs "$LATEST"
+      - name: Validate and install with winget
+        working-directory: app
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pwsh -NoProfile -File packaging/winget/test.ps1 -Manifest "packaging/winget/manifests/i/Invade/Invade/$LATEST"
+      - name: Seal the log
+        if: always()
+        env:
+          NAME: windows-winget
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/seal.sh"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sealed-windows-winget
+          path: ${{ runner.temp }}/sealed-windows-winget.enc
+          if-no-files-found: ignore
+          retention-days: 14
+
+  msix:
+    name: Store package (MSIX)
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: invadelol/app
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.APP_DEPLOY_KEY }}
+          persist-credentials: false
+          path: app
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install
+        working-directory: app
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pnpm install --frozen-lockfile
+      - name: Build the frontend
+        working-directory: app
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pnpm build
+      # The release build tauri-action makes, without an installer around it (so nothing to sign).
+      - name: Build the app
+        working-directory: app
+        env:
+          RUSTFLAGS: -Awarnings
+        run: |
+          echo '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":false}}' > "$RUNNER_TEMP/tauri-prebuilt.json"
+          bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pnpm tauri build --no-bundle --config "$RUNNER_TEMP/tauri-prebuilt.json"
+      - name: Pack the test package
+        working-directory: app
+        run: |
+          exe=$(ls src-tauri/target/release/*.exe | grep -iv -e setup -e uninstall | head -n 1)
+          version=$(node -p "require('./package.json').version")
+          bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pwsh -NoProfile -File packaging/msix/build.ps1 -Exe "$exe" -Version "$version" -Out "$RUNNER_TEMP/msix" -Test
+      # The app reaches GitHub only while it runs here: its site and the statistics service
+      # resolve nowhere, so a test run never counts as a player.
+      - name: Keep the app off its servers
+        shell: pwsh
+        run: |
+          $hosts = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+          foreach ($name in 'invade.lol', 'www.invade.lol', 'eu.aptabase.com') { Add-Content $hosts "0.0.0.0 $name"; Add-Content $hosts ":: $name" }
+          Clear-DnsClientCache
+      # Installs it, starts it from the Start menu, checks it runs as a packaged app (updater off,
+      # start at login through the startup task), then removes it.
+      - name: Install and start the test package
+        working-directory: app
+        run: |
+          msix=$(ls "$RUNNER_TEMP"/msix/*_test.msix)
+          bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pwsh -NoProfile -File packaging/msix/test.ps1 -Msix "$msix" -Cer "$RUNNER_TEMP/msix/invade-msix-test.cer"
+      - name: Seal the log
+        if: always()
+        env:
+          NAME: windows-msix
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/seal.sh"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sealed-windows-msix
+          path: ${{ runner.temp }}/sealed-windows-msix.enc
           if-no-files-found: ignore
           retention-days: 14
 
