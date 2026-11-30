@@ -8,7 +8,7 @@ Get the latest installer from the **[Releases](../../releases/latest)** page:
 
 | Platform | File |
 | --- | --- |
-| Windows (x64) | `Invade_*_x64-setup.exe` |
+| Windows (x64) | [`Invade-Setup.exe`](https://github.com/invadelol/releases/releases/download/installer/Invade-Setup.exe): installs the latest version. Or the full installer, `Invade_*_x64-setup.exe` |
 | macOS, Apple Silicon (M1 and later) | `Invade_*_aarch64.dmg` |
 | macOS, Intel | `Invade_*_x64.dmg` |
 
