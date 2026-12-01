@@ -1,0 +1,197 @@
+name: Nightly
+
+# Builds Invade Nightly for Windows from a ref of the private invadelol/app (its `nightly` branch by
+# default): a second app that installs and runs beside Invade, with its own identifier, name, icons
+# and update feed. Publishes it to the prerelease tagged `nightly` of this repo, replacing that
+# release's files on every run: the NSIS installer and its signature, Invade-Nightly-Setup.exe, and
+# the `latest-nightly.json` feed Invade Nightly updates from.
+#
+# It never creates a version tag and never touches the latest release: the stable feed
+# (releases/latest/download/latest.json) is only ever served from a full release, and this one is
+# a prerelease that is never marked latest.
+#
+# As in ci.yaml and release.yaml, the app's code stays private: every command that touches it runs
+# through .github/scripts/q.sh, and its output is sealed for the maintainer's key at the end of the
+# job (`node ~/.invade-ci/open-logs.mjs <run-id>`).
+#
+#   gh workflow run nightly.yaml -R invadelol/releases -f ref=nightly
+#
+# Secrets: APP_DEPLOY_KEY, TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD, as for
+# release.yaml. The prerelease is in this repo, so the built-in token (contents: write) is enough.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or full commit of invadelol/app to build (the nightly branch by default)
+        type: string
+        required: true
+        default: nightly
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: never
+  NO_COLOR: 1
+  # Read by the app's Rust build, its frontend build and its setup: this is Invade Nightly.
+  INVADE_CHANNEL: nightly
+
+jobs:
+  build:
+    name: Windows (x64)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: invadelol/app
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.APP_DEPLOY_KEY }}
+          persist-credentials: false
+          path: app
+      - name: Version
+        id: version
+        working-directory: app
+        env:
+          RUN: ${{ github.run_number }}
+        run: |
+          # The next patch of the app's version, as a prerelease that grows with every run:
+          # 0.3.9 → 0.3.10-nightly.<run>. Invade Nightly updates to any newer run.
+          base=$(node -p "require('./package.json').version" | tr -d '\r')
+          if ! [[ "$base" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo 'The app version is not x.y.z.'
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))-nightly.${RUN}"
+          echo "Invade Nightly $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: The app has the Nightly channel
+        working-directory: app
+        run: |
+          [ -f src-tauri/tauri.nightly.conf.json ] || { echo 'This ref has no src-tauri/tauri.nightly.conf.json.'; exit 1; }
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install
+        working-directory: app
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pnpm install --frozen-lockfile
+      # vue-tsc, then the production build into dist/ (green, community on), bundled as it is. The
+      # app's tests run in ci.yaml on the same ref: dispatch it before or beside this one.
+      - name: Build the frontend
+        working-directory: app
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pnpm build
+      # The Nightly overlay, its version, and no second frontend build, in one config for
+      # `tauri build --config`.
+      - name: Nightly config
+        working-directory: app
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("fs")
+            const conf = JSON.parse(fs.readFileSync("src-tauri/tauri.nightly.conf.json", "utf8"))
+            conf.version = process.env.VERSION
+            conf.build = { ...(conf.build || {}), beforeBuildCommand: "" }
+            fs.writeFileSync(process.env.RUNNER_TEMP + "/tauri-nightly.json", JSON.stringify(conf))
+          '
+      - name: Build the signed installer
+        working-directory: app
+        env:
+          # This build's output is public: allow all warnings, so none prints a code frame.
+          RUSTFLAGS: -Awarnings
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pnpm tauri build --bundles nsis --config "$RUNNER_TEMP/tauri-nightly.json"
+      # Invade-Nightly-Setup.exe: the small setup, pointed at the Nightly feed (app/installer/build.rs).
+      - name: Build Invade Nightly Setup
+        working-directory: app/installer
+        env:
+          RUSTFLAGS: -Awarnings
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" cargo test --locked
+          bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" cargo build --release --locked
+      - name: Stage the files
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          out="$RUNNER_TEMP/nightly"
+          mkdir -p "$out"
+          setup=$(ls app/src-tauri/target/release/bundle/nsis/*-setup.exe | head -n 1)
+          [ -f "$setup" ] || { echo 'No NSIS installer was built.'; exit 1; }
+          [ -s "$setup.sig" ] || { echo 'The installer has no updater signature.'; exit 1; }
+          name="Invade-Nightly_${VERSION}_x64-setup.exe"
+          cp "$setup" "$out/$name"
+          cp "$setup.sig" "$out/$name.sig"
+          cp app/installer/target/release/invade-setup.exe "$out/Invade-Nightly-Setup.exe"
+          ls -l "$out" | awk '{print $5, $NF}'
+      - name: Nightly feed
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          cd "$RUNNER_TEMP/nightly"
+          node -e '
+            const fs = require("fs")
+            const version = process.env.VERSION
+            const name = `Invade-Nightly_${version}_x64-setup.exe`
+            const signature = fs.readFileSync(name + ".sig", "utf8").trim()
+            if (!signature) throw new Error("empty signature")
+            const url = `https://github.com/invadelol/releases/releases/download/nightly/${name}`
+            const entry = { url, signature }
+            fs.writeFileSync("latest-nightly.json", JSON.stringify({
+              version,
+              notes: `Invade Nightly ${version}`,
+              pub_date: new Date().toISOString(),
+              platforms: { "windows-x86_64": entry, "windows-x86_64-nsis": entry },
+            }, null, 2) + "\n")
+            console.log(`latest-nightly.json: ${version}`)
+          '
+      # The prerelease `nightly`: made once, then its files replaced on every run. Never marked
+      # latest, so the stable feed never moves.
+      - name: Publish to the nightly prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          cd "$RUNNER_TEMP/nightly"
+          before=$(gh release view --repo invadelol/releases --json tagName -q .tagName)
+          if ! gh release view nightly --repo invadelol/releases > /dev/null 2>&1; then
+            gh release create nightly --repo invadelol/releases --target main --prerelease --latest=false \
+              --title 'Invade Nightly' \
+              --notes 'Invade Nightly: the next version, built for testing beside Invade. It talks to invade.lol preproduction. Windows: run Invade-Nightly-Setup.exe.'
+          fi
+          for asset in $(gh release view nightly --repo invadelol/releases --json assets -q '.assets[].name'); do
+            gh release delete-asset nightly "$asset" --repo invadelol/releases --yes
+          done
+          gh release upload nightly --repo invadelol/releases --clobber \
+            "Invade-Nightly_${VERSION}_x64-setup.exe" "Invade-Nightly_${VERSION}_x64-setup.exe.sig" \
+            Invade-Nightly-Setup.exe latest-nightly.json
+          gh release edit nightly --repo invadelol/releases --prerelease --latest=false --title "Invade Nightly ${VERSION}"
+          after=$(gh release view --repo invadelol/releases --json tagName -q .tagName)
+          echo "Latest release before: $before, after: $after"
+          [ "$before" = "$after" ] || { echo 'The latest release moved.'; exit 1; }
+          gh release view nightly --repo invadelol/releases --json isPrerelease,assets -q '"prerelease: \(.isPrerelease)", (.assets[].name)'
+      - name: Seal the log
+        if: always()
+        env:
+          NAME: nightly-windows-x64
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/seal.sh"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sealed-nightly-windows-x64
+          path: ${{ runner.temp }}/sealed-nightly-windows-x64.enc
+          if-no-files-found: ignore
+          retention-days: 14
