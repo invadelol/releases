@@ -172,7 +172,14 @@ jobs:
               --title 'Invade Nightly' \
               --notes 'Invade Nightly: the next version, built for testing beside Invade. It talks to invade.lol preproduction. Windows: run Invade-Nightly-Setup.exe.'
           fi
+          # The installer the feed named until now stays one more run: an app that checked
+          # before this run still downloads what it found. Older ones go.
+          keep=$(gh release download nightly --repo invadelol/releases -p latest-nightly.json -O - 2>/dev/null \
+            | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).version)}catch{}})')
           for asset in $(gh release view nightly --repo invadelol/releases --json assets -q '.assets[].name'); do
+            case "$asset" in
+              "Invade-Nightly_${keep}_x64-setup.exe"|"Invade-Nightly_${keep}_x64-setup.exe.sig") [ -n "$keep" ] && continue ;;
+            esac
             gh release delete-asset nightly "$asset" --repo invadelol/releases --yes
           done
           gh release upload nightly --repo invadelol/releases --clobber \
