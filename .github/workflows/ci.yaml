@@ -18,6 +18,10 @@ name: CI
 # Run it:
 #   gh workflow run ci.yaml -R invadelol/releases -f ref=<branch>
 #   (ref: branch, tag or commit of invadelol/app; add -f deep=true for 50x more fuzz and property cases)
+# Pull requests on invadelol/app start it with ref=<full head SHA>, report=true and group=pr-<n>:
+# the run sets a commit status on that SHA (pending, then the result, linking here) with the
+# APP_STATUS_TOKEN secret, which can only write commit statuses. A newer push on the same pull
+# request cancels the older run.
 # Read the sealed logs on the Mac (run id from `gh run list -R invadelol/releases`):
 #   node ~/.invade-ci/open-logs.mjs <run-id>
 on:
@@ -32,12 +36,20 @@ on:
         description: Run the fuzz and property tests 50 times longer
         type: boolean
         default: false
+      report:
+        description: Set a commit status on ref (a full SHA) in invadelol/app
+        type: boolean
+        default: false
+      group:
+        description: Concurrency group; a newer run in the same group cancels this one (default ref)
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ inputs.ref }}
+  group: ci-${{ inputs.group || inputs.ref }}
   cancel-in-progress: true
 
 defaults:
@@ -49,6 +61,26 @@ env:
   NO_COLOR: 1
 
 jobs:
+  # Only the status API is called, with fixed text: nothing from the app reaches this log.
+  pending:
+    name: Status (pending)
+    if: inputs.report
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    steps:
+      - name: Set the pending status
+        env:
+          GH_TOKEN: ${{ secrets.APP_STATUS_TOKEN }}
+          SHA: ${{ inputs.ref }}
+          CONTEXT: ${{ inputs.deep && 'Deep CI' || 'CI' }}
+          URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then echo "APP_STATUS_TOKEN is not set: no status"; exit 0; fi
+          gh api "repos/invadelol/app/statuses/$SHA" -f state=pending -f context="$CONTEXT" \
+            -f description="Running on macOS and Windows" -f target_url="$URL" > /dev/null
+          echo ok
+
   frontend:
     name: Frontend
     runs-on: ubuntu-latest
@@ -163,3 +195,32 @@ jobs:
           path: ${{ runner.temp }}/sealed-${{ matrix.seal }}.enc
           if-no-files-found: ignore
           retention-days: 14
+
+  report:
+    name: Status (result)
+    needs: [frontend, rust]
+    if: always() && inputs.report
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    steps:
+      - name: Set the final status
+        env:
+          GH_TOKEN: ${{ secrets.APP_STATUS_TOKEN }}
+          SHA: ${{ inputs.ref }}
+          CONTEXT: ${{ inputs.deep && 'Deep CI' || 'CI' }}
+          URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          FRONTEND: ${{ needs.frontend.result }}
+          RUST: ${{ needs.rust.result }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then echo "APP_STATUS_TOKEN is not set: no status"; exit 0; fi
+          if [ "$FRONTEND" = success ] && [ "$RUST" = success ]; then
+            state=success; text="Passed"
+          elif [ "$FRONTEND" = cancelled ] || [ "$RUST" = cancelled ]; then
+            state=error; text="Cancelled (a newer push, or by hand)"
+          else
+            state=failure; text="Frontend: $FRONTEND, Rust: $RUST"
+          fi
+          gh api "repos/invadelol/app/statuses/$SHA" -f state="$state" -f context="$CONTEXT" \
+            -f description="$text" -f target_url="$URL" > /dev/null
+          echo "$state"
