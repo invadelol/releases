@@ -32,6 +32,6 @@ if [ "$status" -eq 0 ]; then
   echo ok
   exit 0
 fi
-grep -E '^test result:' "$log" | tail -n 3
+grep -E '^test result:' "$log" | tail -n 6
 echo "failed (exit $status): details in the sealed log"
 exit "$status"
