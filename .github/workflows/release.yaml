@@ -19,9 +19,10 @@ name: Release
 #      free of warnings; the macOS builds below cross-compile, so RUSTFLAGS does not reach build.rs.
 #   3. Tag the commit (e.g. v0.3.1) and push the tag to invadelol/app.
 #   4. gh workflow run release.yaml -R invadelol/releases -f tag=v0.3.1
-#      The build jobs fill a draft release with the installers and the signed update packages.
-#      Then the publish job assembles latest.json and publishes the release as the latest one,
-#      and installed copies update from it.
+#      The build jobs fill a draft release with the installers and the signed update packages,
+#      while the test jobs run the Rust tests on Windows and macOS. Once all of them passed, the
+#      publish job assembles latest.json and publishes the release as the latest one, and installed
+#      copies update from it. If a test fails, the release stays a draft.
 #
 # Secrets of this repo (Settings → Secrets and variables → Actions):
 #   APP_DEPLOY_KEY
@@ -111,9 +112,6 @@ jobs:
       - name: Build the frontend
         working-directory: app
         run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pnpm build
-      - name: Test before packaging
-        working-directory: app/src-tauri
-        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" cargo test --lib --locked
       # Merged into tauri.conf.json by `tauri build --config`: the frontend is already built, so
       # tauri-action must not run beforeBuildCommand (`pnpm build`) again in the public log.
       - name: Skip the frontend build in tauri-action
@@ -191,9 +189,57 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # The Rust tests, once per system, beside the builds instead of inside each of them. They gate the
+  # release: publish waits for them, so a failure leaves a draft that nobody receives.
+  test:
+    name: Tests (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            seal: release-tests-windows
+          - name: macOS
+            os: macos-latest
+            seal: release-tests-macos
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: invadelol/app
+          ref: refs/tags/${{ inputs.tag }}
+          ssh-key: ${{ secrets.APP_DEPLOY_KEY }}
+          persist-credentials: false
+          path: app
+      - uses: dtolnay/rust-toolchain@stable
+      # As in ci.yaml: the app's own script when the tag has it, else all of them in one process.
+      - name: Tests
+        working-directory: app
+        run: |
+          if [ -f scripts/rust-tests.sh ]; then
+            bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" bash scripts/rust-tests.sh
+          else
+            cd src-tauri && bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" cargo test --lib --locked
+          fi
+      - name: Seal the log
+        if: always()
+        env:
+          NAME: ${{ matrix.seal }}
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/seal.sh"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sealed-${{ matrix.seal }}
+          path: ${{ runner.temp }}/sealed-${{ matrix.seal }}.enc
+          if-no-files-found: ignore
+          retention-days: 14
+
   publish:
     name: Publish complete release
-    needs: build
+    needs: [build, test]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
