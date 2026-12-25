@@ -175,6 +175,7 @@ jobs:
         run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" cargo test --lib --locked
       # Crash patterns the suite found are lint errors (Cargo.toml `[lints.clippy]`).
       - name: Clippy
+        if: runner.os == 'macOS' # on Windows, the clippy job below
         working-directory: app/src-tauri
         run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" cargo clippy --lib --tests --locked -- -D warnings
       # The script reads src-tauri/target/debug/deps relative to the working directory, so it runs
@@ -196,9 +197,45 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # Beside the Windows tests, not after them: clippy checks the code in a build of its own, which
+  # shares nothing with the test build. On macOS it stays in the test job: that job ends well before
+  # the Windows one, and macOS runners are few.
+  clippy:
+    name: Clippy (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: invadelol/app
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.APP_DEPLOY_KEY }}
+          persist-credentials: false
+          path: app
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      # Crash patterns the suite found are lint errors (Cargo.toml `[lints.clippy]`).
+      - name: Clippy
+        working-directory: app/src-tauri
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" cargo clippy --lib --tests --locked -- -D warnings
+      - name: Seal the log
+        if: always()
+        env:
+          NAME: clippy-windows
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/seal.sh"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sealed-clippy-windows
+          path: ${{ runner.temp }}/sealed-clippy-windows.enc
+          if-no-files-found: ignore
+          retention-days: 14
+
   report:
     name: Status (result)
-    needs: [frontend, rust]
+    needs: [frontend, rust, clippy]
     if: always() && inputs.report
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -212,14 +249,15 @@ jobs:
           URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           FRONTEND: ${{ needs.frontend.result }}
           RUST: ${{ needs.rust.result }}
+          CLIPPY: ${{ needs.clippy.result }}
         run: |
           if [ -z "$GH_TOKEN" ]; then echo "APP_STATUS_TOKEN is not set: no status"; exit 0; fi
-          if [ "$FRONTEND" = success ] && [ "$RUST" = success ]; then
+          if [ "$FRONTEND" = success ] && [ "$RUST" = success ] && [ "$CLIPPY" = success ]; then
             state=success; text="Passed"
-          elif [ "$FRONTEND" = cancelled ] || [ "$RUST" = cancelled ]; then
+          elif [ "$FRONTEND" = cancelled ] || [ "$RUST" = cancelled ] || [ "$CLIPPY" = cancelled ]; then
             state=error; text="Cancelled (a newer push, or by hand)"
           else
-            state=failure; text="Frontend: $FRONTEND, Rust: $RUST"
+            state=failure; text="Frontend: $FRONTEND, Rust: $RUST, Clippy: $CLIPPY"
           fi
           gh api "repos/invadelol/app/statuses/$SHA" -f state="$state" -f context="$CONTEXT" \
             -f description="$text" -f target_url="$URL" > /dev/null
