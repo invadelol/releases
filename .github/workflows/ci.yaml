@@ -168,11 +168,18 @@ jobs:
       # Unit tests and the deep suite (src/suite: fuzzing, property, security and per-OS tests).
       # The `#[ignore]` ones need a running League client or screen access. A failing fuzz case is
       # saved in src-tauri/target/invade-fuzz, which goes into the sealed log.
+      # The app's scripts/rust-tests.sh runs them all, the slow serial ones in processes of their own;
+      # refs older than that script run them in one process.
       - name: Tests
-        working-directory: app/src-tauri
+        working-directory: app
         env:
           INVADE_FUZZ_SCALE: ${{ inputs.deep && '50' || '1' }}
-        run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" cargo test --lib --locked
+        run: |
+          if [ -f scripts/rust-tests.sh ]; then
+            bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" bash scripts/rust-tests.sh
+          else
+            cd src-tauri && bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" cargo test --lib --locked
+          fi
       # Crash patterns the suite found are lint errors (Cargo.toml `[lints.clippy]`).
       - name: Clippy
         working-directory: app/src-tauri
