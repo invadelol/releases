@@ -145,14 +145,21 @@ jobs:
     timeout-minutes: ${{ inputs.deep && 180 || 60 }}
     strategy:
       fail-fast: false
+      # A deep run shares its 50x fuzz and property cases on Windows between three machines (17x
+      # each). The two extra ones have a seed of their own, so all three run different cases, the
+      # same ones every time, and skip the slow serial tests (`only: rest`, scripts/rust-tests.sh).
+      # macOS runners are few: one machine, with an optimised build instead.
       matrix:
-        include:
-          - name: macOS
-            os: macos-latest
-            seal: rust-macos
-          - name: Windows
-            os: windows-latest
-            seal: rust-windows
+        include: >-
+          ${{ fromJSON(inputs.deep && '[
+            {"name": "macOS", "os": "macos-latest", "seal": "rust-macos", "scale": "50", "opt": "1"},
+            {"name": "Windows", "os": "windows-latest", "seal": "rust-windows", "scale": "17"},
+            {"name": "Windows, fuzz 2 of 3", "os": "windows-latest", "seal": "rust-windows-2", "scale": "17", "seed": "2", "only": "rest"},
+            {"name": "Windows, fuzz 3 of 3", "os": "windows-latest", "seal": "rust-windows-3", "scale": "17", "seed": "3", "only": "rest"}
+          ]' || '[
+            {"name": "macOS", "os": "macos-latest", "seal": "rust-macos"},
+            {"name": "Windows", "os": "windows-latest", "seal": "rust-windows"}
+          ]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -173,10 +180,14 @@ jobs:
       - name: Tests
         working-directory: app
         env:
-          INVADE_FUZZ_SCALE: ${{ inputs.deep && '50' || '1' }}
+          INVADE_FUZZ_SCALE: ${{ matrix.scale || '1' }}
+          INVADE_FUZZ_SEED: ${{ matrix.seed }}
+          ONLY: ${{ matrix.only }}
+          # Overflow checks and debug assertions stay on whatever the level, as in any test build.
+          CARGO_PROFILE_TEST_OPT_LEVEL: ${{ matrix.opt || '0' }}
         run: |
           if [ -f scripts/rust-tests.sh ]; then
-            bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" bash scripts/rust-tests.sh
+            bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" bash scripts/rust-tests.sh $ONLY
           else
             cd src-tauri && bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" cargo test --lib --locked
           fi
