@@ -112,6 +112,10 @@ jobs:
         env:
           # This build's output is public: allow all warnings, so none prints a code frame.
           RUSTFLAGS: -Awarnings
+          # Thin link-time optimisation, on every core: about 2 minutes less than the release
+          # profile's full one, for an exe about 7 % bigger. release.yaml keeps the full one.
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: bash "$GITHUB_WORKSPACE/.github/scripts/q.sh" pnpm tauri build --bundles nsis --config "$RUNNER_TEMP/tauri-nightly.json"
